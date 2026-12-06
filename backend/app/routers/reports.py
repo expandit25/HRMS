@@ -8,7 +8,7 @@ from app.database import get_db
 from app.models import User, Employee
 from app.auth import get_current_admin
 from app.services.export_service import ExportService
-from app.services.attendance_service import get_current_company_date_and_time
+from app.services.attendance_service import AttendanceService, get_current_company_date_and_time
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
@@ -20,6 +20,7 @@ def download_company_excel(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end.replace(day=1))
@@ -46,6 +47,7 @@ def download_company_csv(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end.replace(day=1))
@@ -76,6 +78,7 @@ def download_employee_excel(
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
 
+    AttendanceService.auto_checkout_overdue_records(db, employee_id=employee_id)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end.replace(day=1))
@@ -106,6 +109,7 @@ def download_employee_csv(
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
 
+    AttendanceService.auto_checkout_overdue_records(db, employee_id=employee_id)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end.replace(day=1))

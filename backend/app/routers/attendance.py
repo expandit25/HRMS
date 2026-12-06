@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/attendance", tags=["Attendance"])
 @router.get("/portal/{token}", response_model=EmployeePortalInfo)
 def get_portal_info(token: str, db: Session = Depends(get_db)):
     employee = get_employee_by_token(token, db)
+    AttendanceService.auto_checkout_overdue_records(db, employee_id=employee.employee_id)
     curr_date, _ = get_current_company_date_and_time()
     tz = get_company_tz()
 
@@ -294,6 +295,7 @@ def list_attendance_records(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db, employee_id=employee_id)
     query = db.query(AttendanceRecord, Employee).join(
         Employee, AttendanceRecord.employee_id == Employee.employee_id
     )

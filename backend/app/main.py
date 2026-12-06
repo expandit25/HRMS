@@ -1,7 +1,8 @@
 import os
+import asyncio
 import logging
 from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, Request, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -10,8 +11,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import Base, engine, get_db
+from app.database import Base, engine, get_db, SessionLocal
 from app.seed import seed_database
+from app.services.attendance_service import AttendanceService
+from app.services.event_service import broadcaster
 from app.routers import (
     auth, attendance, leaves, employees, 
     analytics, reports, attachments, events, schedules, departments
@@ -19,6 +22,34 @@ from app.routers import (
 
 logger = logging.getLogger("hrms.security")
 logging.basicConfig(level=logging.INFO)
+
+async def _auto_checkout_loop():
+    """Periodically auto-checkout unclosed check-ins past 20:00 IST."""
+    while True:
+        try:
+            db = SessionLocal()
+            try:
+                updated = AttendanceService.auto_checkout_overdue_records(db)
+                events = [
+                    {
+                        "employee_id": r.employee_id,
+                        "name": r.employee.name if r.employee else r.employee_id,
+                        "department": r.employee.department if r.employee else "",
+                        "time": r.check_out_timestamp.isoformat() if r.check_out_timestamp else None,
+                        "duration": r.recorded_working_duration,
+                        "auto_checkout": True,
+                    }
+                    for r in updated
+                ]
+            finally:
+                db.close()
+            for payload in events:
+                await broadcaster.broadcast("CHECK_OUT", payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Auto-checkout background sweep error: {e}")
+        await asyncio.sleep(60)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,7 +62,16 @@ async def lifespan(app: FastAPI):
             seed_database()
         except Exception as e:
             logger.warning(f"Development startup seed notice: {e}")
-    yield
+    scheduler_task = None
+    if not os.getenv("TESTING"):
+        scheduler_task = asyncio.create_task(_auto_checkout_loop())
+    try:
+        yield
+    finally:
+        if scheduler_task:
+            scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await scheduler_task
 
 app = FastAPI(
     title="Expandit Attendance System",

@@ -386,3 +386,120 @@ def test_individual_employee_dashboard_back_month_history():
         headers=headers
     )
     assert bad_res.status_code == 400
+
+
+def test_auto_checkout_at_20_00_ist_for_unclosed_employee_only():
+    from app.database import SessionLocal
+    from app.models import AuditLog
+    from app.services.attendance_service import AttendanceService
+
+    db = SessionLocal()
+    rec_ids = []
+    try:
+        # Clean up any leftover records on these test dates
+        db.query(AttendanceRecord).filter(
+            AttendanceRecord.employee_id.in_(["EXP-101", "EXP-104"]),
+            AttendanceRecord.attendance_date.in_([date(2025, 11, 10), date(2025, 11, 12)])
+        ).delete(synchronize_session=False)
+        db.commit()
+
+        # 1. Open check-in at 10:00 IST (04:30 UTC) on 2025-11-10 for EXP-101
+        rec_open = AttendanceRecord(
+            employee_id="EXP-101",
+            attendance_date=date(2025, 11, 10),
+            attendance_classification="PRESENT",
+            day_type="FULL_DAY",
+            check_in_timestamp=datetime(2025, 11, 10, 4, 30, tzinfo=timezone.utc),
+            check_out_timestamp=None,
+            recorded_working_duration=None,
+            is_late=False,
+            is_early_departure=False,
+            is_incomplete=True,
+        )
+        # 2. Open check-in at 20:30 IST (15:00 UTC) on 2025-11-12 for EXP-101 (after 20:00 IST)
+        rec_after_cutoff = AttendanceRecord(
+            employee_id="EXP-101",
+            attendance_date=date(2025, 11, 12),
+            attendance_classification="PRESENT",
+            day_type="FULL_DAY",
+            check_in_timestamp=datetime(2025, 11, 12, 15, 0, tzinfo=timezone.utc),
+            check_out_timestamp=None,
+            recorded_working_duration=None,
+            is_late=False,
+            is_early_departure=False,
+            is_incomplete=True,
+        )
+        db.add_all([rec_open, rec_after_cutoff])
+        db.commit()
+        db.refresh(rec_open)
+        db.refresh(rec_after_cutoff)
+        rec_ids = [rec_open.id, rec_after_cutoff.id]
+
+        # Ensure EXP-104 has no record on 2025-11-10
+        assert db.query(AttendanceRecord).filter(
+            AttendanceRecord.employee_id == "EXP-104",
+            AttendanceRecord.attendance_date == date(2025, 11, 10)
+        ).first() is None
+
+        # 3. Sweep at 19:59 IST (14:29 UTC) on 2025-11-10 -> should NOT close yet
+        early_updated = AttendanceService.auto_checkout_overdue_records(
+            db, now_utc=datetime(2025, 11, 10, 14, 29, tzinfo=timezone.utc)
+        )
+        assert early_updated == []
+        db.refresh(rec_open)
+        assert rec_open.check_out_timestamp is None
+        assert rec_open.is_incomplete is True
+
+        # 4. Sweep at 20:00 IST (14:30 UTC) on 2025-11-10 -> should close EXP-101 only
+        updated = AttendanceService.auto_checkout_overdue_records(
+            db, now_utc=datetime(2025, 11, 10, 14, 30, tzinfo=timezone.utc)
+        )
+        assert len(updated) == 1
+        assert updated[0].id == rec_open.id
+
+        db.refresh(rec_open)
+        cout = rec_open.check_out_timestamp
+        if cout.tzinfo is None:
+            cout = cout.replace(tzinfo=timezone.utc)
+        assert cout == datetime(2025, 11, 10, 14, 30, tzinfo=timezone.utc)
+        assert rec_open.recorded_working_duration == 10.0
+        assert rec_open.is_incomplete is False
+
+        # EXP-104 still has NO record on 2025-11-10
+        assert db.query(AttendanceRecord).filter(
+            AttendanceRecord.employee_id == "EXP-104",
+            AttendanceRecord.attendance_date == date(2025, 11, 10)
+        ).first() is None
+
+        # AuditLog created for SYSTEM AUTO_CHECK_OUT
+        audit = db.query(AuditLog).filter(
+            AuditLog.action == "AUTO_CHECK_OUT",
+            AuditLog.actor == "SYSTEM",
+            AuditLog.entity_id == str(rec_open.id)
+        ).first()
+        assert audit is not None
+
+        # 5. Idempotency check at 20:05 IST -> returns empty
+        again = AttendanceService.auto_checkout_overdue_records(
+            db, now_utc=datetime(2025, 11, 10, 14, 35, tzinfo=timezone.utc)
+        )
+        assert again == []
+
+        # 6. Sweep at 21:00 IST (15:30 UTC) on 2025-11-12 -> check-in after 20:00 IST NOT auto-closed
+        after_updated = AttendanceService.auto_checkout_overdue_records(
+            db, now_utc=datetime(2025, 11, 12, 15, 30, tzinfo=timezone.utc)
+        )
+        assert after_updated == []
+        db.refresh(rec_after_cutoff)
+        assert rec_after_cutoff.check_out_timestamp is None
+    finally:
+        if rec_ids:
+            db.query(AuditLog).filter(
+                AuditLog.action == "AUTO_CHECK_OUT",
+                AuditLog.entity_id.in_([str(rid) for rid in rec_ids])
+            ).delete(synchronize_session=False)
+            db.query(AttendanceRecord).filter(
+                AttendanceRecord.id.in_(rec_ids)
+            ).delete(synchronize_session=False)
+            db.commit()
+        db.close()

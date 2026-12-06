@@ -9,6 +9,7 @@ from app.models import Employee, User, WorkSchedule, AttendanceRecord, LeaveRequ
 from app.schemas import EmployeeCreate, EmployeeUpdate, EmployeeResponse, EmployeePortalLinkResponse
 from app.auth import get_current_admin
 from app.services.analytics_service import AnalyticsService
+from app.services.attendance_service import AttendanceService
 
 router = APIRouter(prefix="/api/employees", tags=["Employees"])
 
@@ -198,6 +199,8 @@ def get_individual_employee_dashboard(
     emp = db.query(Employee).filter(Employee.employee_id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
+
+    AttendanceService.auto_checkout_overdue_records(db, employee_id=employee_id)
 
     # Default to current month if no range specified
     end = end_date or date.today()

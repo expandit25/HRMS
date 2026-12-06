@@ -8,7 +8,7 @@ from app.models import User, AttendanceRecord, Employee, AuditLog
 from app.schemas import KPICardData, AuditLogResponse
 from app.auth import get_current_admin
 from app.services.analytics_service import AnalyticsService
-from app.services.attendance_service import get_current_company_date_and_time
+from app.services.attendance_service import AttendanceService, get_current_company_date_and_time
 
 router = APIRouter(prefix="/api/analytics", tags=["Analytics"])
 
@@ -20,6 +20,7 @@ def get_kpis(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     return AnalyticsService.get_dashboard_kpis(
         db=db,
         start_date=start_date,
@@ -34,6 +35,7 @@ def get_distribution(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     return AnalyticsService.get_attendance_distribution(
         db=db,
         target_date=target_date,
@@ -49,6 +51,7 @@ def get_trends(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end - timedelta(days=14))
@@ -68,6 +71,7 @@ def get_department_analysis(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end - timedelta(days=30))
@@ -105,6 +109,7 @@ def get_ranking(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
     end = end_date or curr_d
     start = start_date or (end - timedelta(days=30))
@@ -121,6 +126,7 @@ def get_exceptions(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
+    AttendanceService.auto_checkout_overdue_records(db)
     curr_d, _ = get_current_company_date_and_time()
 
     missing_checkouts = db.query(AttendanceRecord, Employee).join(

@@ -1,5 +1,5 @@
 from datetime import datetime, date, time, timezone, timedelta
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, List
 from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
@@ -14,6 +14,8 @@ def get_company_tz() -> ZoneInfo:
         return ZoneInfo(settings.COMPANY_TIMEZONE)
     except Exception:
         return ZoneInfo("Asia/Kolkata")
+
+AUTO_CHECKOUT_TIME = time(20, 0)
 
 def get_current_company_date_and_time() -> Tuple[date, datetime]:
     tz = get_company_tz()
@@ -133,7 +135,72 @@ class AttendanceService:
             return existing
 
     @staticmethod
+    def auto_checkout_overdue_records(
+        db: Session,
+        now_utc: Optional[datetime] = None,
+        employee_id: Optional[str] = None,
+    ) -> List[AttendanceRecord]:
+        """Automatically check out open check-in records at 20:00 IST for employees who forgot to check out."""
+        tz = get_company_tz()
+        current_utc = now_utc or datetime.now(timezone.utc)
+        if current_utc.tzinfo is None:
+            current_utc = current_utc.replace(tzinfo=timezone.utc)
+        local_now = current_utc.astimezone(tz)
+        curr_date = local_now.date()
+        max_date = curr_date if local_now.time() >= AUTO_CHECKOUT_TIME else (curr_date - timedelta(days=1))
+
+        query = db.query(AttendanceRecord).filter(
+            AttendanceRecord.check_in_timestamp.isnot(None),
+            AttendanceRecord.check_out_timestamp.is_(None),
+            AttendanceRecord.attendance_date <= max_date,
+            AttendanceRecord.attendance_classification.notin_(["ABSENT", "ON_LEAVE"]),
+        )
+        if employee_id:
+            query = query.filter(AttendanceRecord.employee_id == employee_id)
+
+        open_records = query.all()
+        if not open_records:
+            return []
+
+        updated: List[AttendanceRecord] = []
+        for record in open_records:
+            cutoff_local = datetime.combine(record.attendance_date, AUTO_CHECKOUT_TIME, tzinfo=tz)
+            cutoff_utc = cutoff_local.astimezone(timezone.utc)
+            check_in_ts = record.check_in_timestamp
+            if check_in_ts.tzinfo is None:
+                check_in_ts = check_in_ts.replace(tzinfo=timezone.utc)
+            if check_in_ts >= cutoff_utc:
+                continue
+
+            record.check_out_timestamp = cutoff_utc
+            record.recorded_working_duration = calculate_working_hours(check_in_ts, cutoff_utc)
+            schedule = record.employee.schedule if record.employee else None
+            record.is_early_departure = check_early_departure(cutoff_local, schedule)
+            record.is_incomplete = False
+
+            db.add(AuditLog(
+                actor="SYSTEM",
+                actor_role="SYSTEM",
+                action="AUTO_CHECK_OUT",
+                entity_type="ATTENDANCE",
+                entity_id=str(record.id),
+                after_values=json.dumps({
+                    "employee_id": record.employee_id,
+                    "attendance_date": record.attendance_date.isoformat(),
+                    "check_out_timestamp": cutoff_utc.isoformat(),
+                    "recorded_working_duration": record.recorded_working_duration,
+                }),
+                reason="Automatic check-out at 20:00 IST for unclosed check-in",
+            ))
+            updated.append(record)
+
+        if updated:
+            db.commit()
+        return updated
+
+    @staticmethod
     def process_check_out(db: Session, employee: Employee) -> AttendanceRecord:
+        AttendanceService.auto_checkout_overdue_records(db, employee_id=employee.employee_id)
         current_date, now_utc = get_current_company_date_and_time()
         tz = get_company_tz()
         local_now = datetime.now(tz)
