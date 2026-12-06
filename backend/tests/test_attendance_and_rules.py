@@ -326,3 +326,63 @@ def test_manual_attendance_add_and_correct():
     record = add_res.json()
     assert record["employee_id"] == "EXP-101"
     assert record["is_manually_corrected"] is True
+
+def test_individual_employee_dashboard_back_month_history():
+    login_res = client.post("/api/auth/login", data={"username": "admin", "password": ADMIN_PASSWORD})
+    token = login_res.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    today = date.today()
+    curr_month_date = today.replace(day=2) if today.day == 1 else today.replace(day=1)
+
+    res_back = client.post(
+        "/api/attendance/records/manual-add",
+        headers=headers,
+        json={
+            "employee_id": "EXP-101",
+            "attendance_date": "2025-10-15",
+            "attendance_classification": "PRESENT",
+            "day_type": "FULL_DAY",
+            "check_in_time": "10:00",
+            "check_out_time": "18:30",
+            "reason": "Seed past month record for dashboard test"
+        }
+    )
+    assert res_back.status_code == 200
+
+    res_curr = client.post(
+        "/api/attendance/records/manual-add",
+        headers=headers,
+        json={
+            "employee_id": "EXP-101",
+            "attendance_date": curr_month_date.isoformat(),
+            "attendance_classification": "PRESENT",
+            "day_type": "FULL_DAY",
+            "check_in_time": "10:00",
+            "check_out_time": "18:00",
+            "reason": "Seed current month record for dashboard isolation test"
+        }
+    )
+    assert res_curr.status_code == 200
+
+    dash_res = client.get(
+        "/api/employees/EXP-101/dashboard?start_date=2025-10-01&end_date=2025-10-31",
+        headers=headers
+    )
+    assert dash_res.status_code == 200
+    data = dash_res.json()
+    assert data["kpis"]["recorded_present_days"] == 1
+    assert data["kpis"]["total_working_hours"] == 8.5
+
+    history_dates = [r["date"] for r in data["attendance_history"]]
+    assert "2025-10-15" in history_dates
+    assert curr_month_date.isoformat() not in history_dates
+
+    assert len(data["calendar"]) == 31
+    assert data["calendar"][0]["date"] == "2025-10-01"
+
+    bad_res = client.get(
+        "/api/employees/EXP-101/dashboard?start_date=2025-10-31&end_date=2025-10-01",
+        headers=headers
+    )
+    assert bad_res.status_code == 400

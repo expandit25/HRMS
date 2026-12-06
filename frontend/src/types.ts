@@ -210,8 +210,35 @@ export interface IndividualDashboardData {
     late_arrivals: number;
     missing_check_outs: number;
   };
-  attendance_history: AttendanceRecord[];
-  leave_history: LeaveRequest[];
+  attendance_history: Array<{
+    id: number;
+    date: string;
+    status: string;
+    day_type: string;
+    check_in?: string | null;
+    check_out?: string | null;
+    duration?: number | null;
+    is_late: boolean;
+    is_early_departure: boolean;
+    is_incomplete: boolean;
+    is_manually_corrected: boolean;
+    correction_reason?: string | null;
+  }>;
+  leave_history: Array<{
+    id: number;
+    leave_type: string;
+    start_date: string;
+    end_date: string;
+    status: string;
+    reason: string;
+    remarks?: string | null;
+    submitted_at: string;
+    attachments: Array<{
+      id: number;
+      filename: string;
+      size: number;
+    }>;
+  }>;
   calendar: CalendarDay[];
 }
 

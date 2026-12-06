@@ -36,17 +36,49 @@ interface IndividualEmployeeDashboardProps {
   onBackToDirectory?: () => void;
 }
 
+const getCurrentMonthStr = (): string => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const getMonthBounds = (ym: string): { startDate: string; endDate: string } => {
+  const [yStr, mStr] = ym.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const lastDay = new Date(year, month, 0).getDate();
+  return {
+    startDate: `${yStr}-${mStr}-01`,
+    endDate: `${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`,
+  };
+};
+
+const shiftMonth = (ym: string, delta: number): string => {
+  const [yStr, mStr] = ym.split('-');
+  const d = new Date(Number(yStr), Number(mStr) - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const formatMonthLabel = (ym: string): string => {
+  const [yStr, mStr] = ym.split('-');
+  return new Date(Number(yStr), Number(mStr) - 1, 1).toLocaleDateString('en-US', {
+    month: 'long',
+    year: 'numeric',
+  });
+};
+
 export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardProps> = ({
   selectedEmployeeId = 'EXP-101',
   onBackToDirectory,
 }) => {
+  const currentMonth = getCurrentMonthStr();
   const [employeeId, setEmployeeId] = useState<string>(selectedEmployeeId);
   const [employeesList, setEmployeesList] = useState<Employee[]>([]);
   const [data, setData] = useState<IndividualDashboardData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
+  const [selectedMonth, setSelectedMonth] = useState<string>(currentMonth);
   const [exporting, setExporting] = useState<'EXCEL' | 'CSV' | null>(null);
+
+  const { startDate, endDate } = getMonthBounds(selectedMonth);
 
   useEffect(() => {
     if (selectedEmployeeId) {
@@ -63,11 +95,7 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
     if (!employeeId) return;
     try {
       setLoading(true);
-      const res = await api.getEmployeeDashboard(
-        employeeId,
-        startDate || undefined,
-        endDate || undefined
-      );
+      const res = await api.getEmployeeDashboard(employeeId, startDate, endDate);
       setData(res);
     } catch (err) {
       console.error('Failed to load employee dashboard', err);
@@ -78,13 +106,13 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
 
   useEffect(() => {
     fetchDashboardData();
-  }, [employeeId, startDate, endDate]);
+  }, [employeeId, selectedMonth]);
 
   const handleExportExcel = async () => {
     try {
       setExporting('EXCEL');
-      const url = api.getEmployeeExcelUrl(employeeId, startDate || undefined, endDate || undefined);
-      await api.downloadFile(url, `Expandit_Attendance_${employeeId}.xlsx`);
+      const url = api.getEmployeeExcelUrl(employeeId, startDate, endDate);
+      await api.downloadFile(url, `Expandit_Attendance_${employeeId}_${selectedMonth}.xlsx`);
     } catch (err: any) {
       alert(err.message || 'Export failed');
     } finally {
@@ -95,8 +123,8 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
   const handleExportCsv = async () => {
     try {
       setExporting('CSV');
-      const url = api.getEmployeeCsvUrl(employeeId, startDate || undefined, endDate || undefined);
-      await api.downloadFile(url, `Expandit_Attendance_${employeeId}.csv`);
+      const url = api.getEmployeeCsvUrl(employeeId, startDate, endDate);
+      await api.downloadFile(url, `Expandit_Attendance_${employeeId}_${selectedMonth}.csv`);
     } catch (err: any) {
       alert(err.message || 'Export failed');
     } finally {
@@ -148,8 +176,53 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
           </div>
         </div>
 
-        {/* Employee Switcher Dropdown & Export Controls */}
+        {/* Employee Switcher Dropdown, Month Selector & Export Controls */}
         <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1 bg-white/70 p-1 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setSelectedMonth((m) => shiftMonth(m, -1))}
+              className="cursor-pointer p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 transition-colors"
+              title="Previous Month"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <input
+              type="month"
+              value={selectedMonth}
+              max={currentMonth}
+              onChange={(e) => {
+                if (e.target.value) setSelectedMonth(e.target.value);
+              }}
+              className="glass-input px-2.5 py-1 rounded-lg text-xs font-bold text-[#16194F] cursor-pointer"
+              aria-label="Select Month"
+            />
+            <button
+              type="button"
+              disabled={selectedMonth >= currentMonth}
+              onClick={() =>
+                setSelectedMonth((m) => {
+                  const next = shiftMonth(m, 1);
+                  return next > currentMonth ? currentMonth : next;
+                })
+              }
+              className="cursor-pointer p-1.5 rounded-lg hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-slate-600 transition-colors"
+              title="Next Month"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+            {selectedMonth !== currentMonth && (
+              <button
+                type="button"
+                onClick={() => setSelectedMonth(currentMonth)}
+                className="cursor-pointer px-2 py-1 rounded-lg text-[11px] font-bold text-[#00A3E0] hover:bg-sky-50 transition-colors"
+                title="Jump to current month"
+              >
+                This Month
+              </button>
+            )}
+          </div>
+
           <select
             value={employeeId}
             onChange={(e) => setEmployeeId(e.target.value)}
@@ -266,7 +339,7 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
               <div>
                 <h3 className="text-sm font-bold text-[#16194F] flex items-center gap-1.5">
                   <Calendar className="w-4 h-4 text-[#00A3E0]" />
-                  <span>Monthly Attendance Calendar</span>
+                  <span>Monthly Attendance Calendar — {formatMonthLabel(selectedMonth)}</span>
                 </h3>
                 <p className="text-xs text-slate-400">
                   Color-coded daily status indicators including holidays, weekends and incomplete entries
@@ -345,44 +418,54 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Date-wise Attendance History */}
             <div className="glass-panel rounded-2xl p-5 border border-white/80 shadow-xs">
-              <h3 className="text-sm font-bold text-[#16194F] mb-3">Attendance History</h3>
+              <h3 className="text-sm font-bold text-[#16194F] mb-3">
+                Attendance History ({formatMonthLabel(selectedMonth)})
+              </h3>
               <div className="overflow-x-auto max-h-72">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-100 text-slate-400 font-semibold sticky top-0 bg-white/90">
-                      <th className="pb-2">Date</th>
-                      <th className="pb-2">Status</th>
-                      <th className="pb-2">Check-In</th>
-                      <th className="pb-2">Check-Out</th>
-                      <th className="pb-2 text-right">Hours</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {data.attendance_history.map((r) => (
-                      <tr key={r.id} className="hover:bg-white/60">
-                        <td className="py-2 font-mono text-slate-700">{r.attendance_date}</td>
-                        <td className="py-2">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              r.attendance_classification === 'PRESENT'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : r.attendance_classification === 'HALF_DAY'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-red-100 text-red-800'
-                            }`}
-                          >
-                            {r.attendance_classification}
-                          </span>
-                        </td>
-                        <td className="py-2 font-mono text-slate-600">{formatIST(r.check_in_timestamp)}</td>
-                        <td className="py-2 font-mono text-slate-600">{formatIST(r.check_out_timestamp)}</td>
-                        <td className="py-2 text-right font-mono font-bold text-slate-800">
-                          {r.recorded_working_duration ? `${r.recorded_working_duration}h` : '-'}
-                        </td>
+                {data.attendance_history.length === 0 ? (
+                  <p className="text-xs text-slate-400 italic py-6 text-center">
+                    No attendance records found for {formatMonthLabel(selectedMonth)}.
+                  </p>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-100 text-slate-400 font-semibold sticky top-0 bg-white/90">
+                        <th className="pb-2">Date</th>
+                        <th className="pb-2">Status</th>
+                        <th className="pb-2">Check-In</th>
+                        <th className="pb-2">Check-Out</th>
+                        <th className="pb-2 text-right">Hours</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {data.attendance_history.map((r) => (
+                        <tr key={r.id} className="hover:bg-white/60">
+                          <td className="py-2 font-mono text-slate-700">{r.date}</td>
+                          <td className="py-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                r.status === 'PRESENT'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : r.status === 'HALF_DAY'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : r.status === 'ON_LEAVE'
+                                  ? 'bg-cyan-100 text-cyan-800'
+                                  : 'bg-red-100 text-red-800'
+                              }`}
+                            >
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="py-2 font-mono text-slate-600">{formatIST(r.check_in ?? undefined)}</td>
+                          <td className="py-2 font-mono text-slate-600">{formatIST(r.check_out ?? undefined)}</td>
+                          <td className="py-2 text-right font-mono font-bold text-slate-800">
+                            {r.duration ? `${r.duration}h` : '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
             </div>
 
@@ -432,7 +515,7 @@ export const IndividualEmployeeDashboard: React.FC<IndividualEmployeeDashboardPr
                             {l.attachments && l.attachments.length > 0 ? (
                               <button
                                 type="button"
-                                onClick={() => api.downloadAttachment(l.attachments[0].id, l.attachments[0].original_filename)}
+                                onClick={() => api.downloadAttachment(l.attachments[0].id, l.attachments[0].filename)}
                                 className="cursor-pointer inline-flex items-center gap-1 text-[11px] font-bold text-[#00A3E0] hover:underline"
                                 title="Download uploaded medical/supporting document securely"
                               >

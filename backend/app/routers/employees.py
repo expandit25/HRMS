@@ -202,6 +202,8 @@ def get_individual_employee_dashboard(
     # Default to current month if no range specified
     end = end_date or date.today()
     start = start_date or end.replace(day=1)
+    if start > end:
+        raise HTTPException(status_code=400, detail="start_date cannot be after end_date")
 
     # Attendance records
     records = db.query(AttendanceRecord).filter(
