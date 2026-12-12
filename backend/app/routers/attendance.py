@@ -314,7 +314,8 @@ def list_attendance_records(
         curr_d, _ = get_current_company_date_and_time()
         query = query.filter(
             AttendanceRecord.check_in_timestamp.isnot(None),
-            AttendanceRecord.check_out_timestamp.is_(None)
+            AttendanceRecord.check_out_timestamp.is_(None),
+            AttendanceRecord.attendance_date < curr_d
         )
     if search:
         search_fmt = f"%{search}%"

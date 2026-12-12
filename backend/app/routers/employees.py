@@ -9,7 +9,7 @@ from app.models import Employee, User, WorkSchedule, AttendanceRecord, LeaveRequ
 from app.schemas import EmployeeCreate, EmployeeUpdate, EmployeeResponse, EmployeePortalLinkResponse
 from app.auth import get_current_admin
 from app.services.analytics_service import AnalyticsService
-from app.services.attendance_service import AttendanceService
+from app.services.attendance_service import AttendanceService, get_current_company_date_and_time
 
 router = APIRouter(prefix="/api/employees", tags=["Employees"])
 
@@ -203,7 +203,7 @@ def get_individual_employee_dashboard(
     AttendanceService.auto_checkout_overdue_records(db, employee_id=employee_id)
 
     # Default to current month if no range specified
-    end = end_date or date.today()
+    end = end_date or get_current_company_date_and_time()[0]
     start = start_date or end.replace(day=1)
     if start > end:
         raise HTTPException(status_code=400, detail="start_date cannot be after end_date")

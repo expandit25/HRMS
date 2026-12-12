@@ -1,7 +1,7 @@
 from datetime import datetime, date, time, timezone, timedelta
 from typing import Optional, Tuple, Dict, Any, List
 from zoneinfo import ZoneInfo
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from fastapi import HTTPException, status
 import json
 
@@ -9,11 +9,14 @@ from app.config import settings
 from app.models import AttendanceRecord, Employee, WorkSchedule, AuditLog, Notification, LeaveRequest
 from app.services.event_service import broadcaster
 
-def get_company_tz() -> ZoneInfo:
+def get_company_tz():
     try:
         return ZoneInfo(settings.COMPANY_TIMEZONE)
     except Exception:
-        return ZoneInfo("Asia/Kolkata")
+        try:
+            return ZoneInfo("Asia/Kolkata")
+        except Exception:
+            return timezone(timedelta(hours=5, minutes=30))
 
 AUTO_CHECKOUT_TIME = time(20, 0)
 
@@ -64,6 +67,7 @@ class AttendanceService:
         employee: Employee, 
         day_type: str = "FULL_DAY"
     ) -> AttendanceRecord:
+        AttendanceService.auto_checkout_overdue_records(db, employee_id=employee.employee_id)
         current_date, now_utc = get_current_company_date_and_time()
         tz = get_company_tz()
         local_now = datetime.now(tz)
@@ -149,7 +153,9 @@ class AttendanceService:
         curr_date = local_now.date()
         max_date = curr_date if local_now.time() >= AUTO_CHECKOUT_TIME else (curr_date - timedelta(days=1))
 
-        query = db.query(AttendanceRecord).filter(
+        query = db.query(AttendanceRecord).options(
+            joinedload(AttendanceRecord.employee).joinedload(Employee.schedule)
+        ).filter(
             AttendanceRecord.check_in_timestamp.isnot(None),
             AttendanceRecord.check_out_timestamp.is_(None),
             AttendanceRecord.attendance_date <= max_date,
@@ -158,7 +164,7 @@ class AttendanceService:
         if employee_id:
             query = query.filter(AttendanceRecord.employee_id == employee_id)
 
-        open_records = query.all()
+        open_records = query.with_for_update(skip_locked=True).all()
         if not open_records:
             return []
 
@@ -195,7 +201,11 @@ class AttendanceService:
             updated.append(record)
 
         if updated:
-            db.commit()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         return updated
 
     @staticmethod

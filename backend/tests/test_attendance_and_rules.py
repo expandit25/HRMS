@@ -492,6 +492,13 @@ def test_auto_checkout_at_20_00_ist_for_unclosed_employee_only():
         assert after_updated == []
         db.refresh(rec_after_cutoff)
         assert rec_after_cutoff.check_out_timestamp is None
+
+        # 7. Exactly one AUTO_CHECK_OUT audit log exists for rec_open
+        audit_count = db.query(AuditLog).filter(
+            AuditLog.action == "AUTO_CHECK_OUT",
+            AuditLog.entity_id == str(rec_open.id)
+        ).count()
+        assert audit_count == 1
     finally:
         if rec_ids:
             db.query(AuditLog).filter(
@@ -503,3 +510,54 @@ def test_auto_checkout_at_20_00_ist_for_unclosed_employee_only():
             ).delete(synchronize_session=False)
             db.commit()
         db.close()
+
+
+def test_auto_checkout_background_sweep_helper():
+    from app.database import SessionLocal
+    from app.main import _run_auto_checkout_sweep
+    from app.models import AuditLog
+
+    db = SessionLocal()
+    rec_id = None
+    try:
+        db.query(AttendanceRecord).filter(
+            AttendanceRecord.employee_id == "EXP-101",
+            AttendanceRecord.attendance_date == date(2025, 11, 11)
+        ).delete(synchronize_session=False)
+        db.commit()
+
+        rec = AttendanceRecord(
+            employee_id="EXP-101",
+            attendance_date=date(2025, 11, 11),
+            attendance_classification="PRESENT",
+            day_type="FULL_DAY",
+            check_in_timestamp=datetime(2025, 11, 11, 4, 30, tzinfo=timezone.utc),
+            check_out_timestamp=None,
+            recorded_working_duration=None,
+            is_late=False,
+            is_early_departure=False,
+            is_incomplete=True,
+        )
+        db.add(rec)
+        db.commit()
+        db.refresh(rec)
+        rec_id = rec.id
+        db.close()
+
+        events = _run_auto_checkout_sweep()
+        matching = [e for e in events if e["employee_id"] == "EXP-101"]
+        assert len(matching) >= 1
+        assert matching[0]["auto_checkout"] is True
+        assert matching[0]["duration"] == 10.0
+    finally:
+        cleanup_db = SessionLocal()
+        if rec_id is not None:
+            cleanup_db.query(AuditLog).filter(
+                AuditLog.action == "AUTO_CHECK_OUT",
+                AuditLog.entity_id == str(rec_id)
+            ).delete(synchronize_session=False)
+            cleanup_db.query(AttendanceRecord).filter(
+                AttendanceRecord.id == rec_id
+            ).delete(synchronize_session=False)
+            cleanup_db.commit()
+        cleanup_db.close()

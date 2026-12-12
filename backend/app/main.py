@@ -23,26 +23,31 @@ from app.routers import (
 logger = logging.getLogger("hrms.security")
 logging.basicConfig(level=logging.INFO)
 
+def _run_auto_checkout_sweep() -> list[dict]:
+    """Run one synchronous auto-checkout sweep and extract SSE payloads before closing."""
+    db = SessionLocal()
+    db.expire_on_commit = False
+    try:
+        updated = AttendanceService.auto_checkout_overdue_records(db)
+        return [
+            {
+                "employee_id": r.employee_id,
+                "name": r.employee.name if r.employee else r.employee_id,
+                "department": r.employee.department if r.employee else "",
+                "time": r.check_out_timestamp.isoformat() if r.check_out_timestamp else None,
+                "duration": r.recorded_working_duration,
+                "auto_checkout": True,
+            }
+            for r in updated
+        ]
+    finally:
+        db.close()
+
 async def _auto_checkout_loop():
     """Periodically auto-checkout unclosed check-ins past 20:00 IST."""
     while True:
         try:
-            db = SessionLocal()
-            try:
-                updated = AttendanceService.auto_checkout_overdue_records(db)
-                events = [
-                    {
-                        "employee_id": r.employee_id,
-                        "name": r.employee.name if r.employee else r.employee_id,
-                        "department": r.employee.department if r.employee else "",
-                        "time": r.check_out_timestamp.isoformat() if r.check_out_timestamp else None,
-                        "duration": r.recorded_working_duration,
-                        "auto_checkout": True,
-                    }
-                    for r in updated
-                ]
-            finally:
-                db.close()
+            events = await asyncio.to_thread(_run_auto_checkout_sweep)
             for payload in events:
                 await broadcaster.broadcast("CHECK_OUT", payload)
         except asyncio.CancelledError:
