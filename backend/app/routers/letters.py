@@ -32,6 +32,7 @@ from app.routers.auth import get_client_ip
 from app.routers.me import _require_linked_employee
 from app.services.object_storage import (
     delete_storage_ref,
+    materialize_storage_ref,
     read_storage_ref,
     storage_ref_exists,
     write_storage_object,
@@ -403,6 +404,40 @@ def delete_letterhead_template(
     if object_to_delete:
         delete_storage_ref(object_to_delete)
     return {"message": action_detail, "archived": ref_count > 0, "id": template_id}
+
+
+@router.get("/api/hr/document-templates/{template_id}/preview")
+def preview_letterhead_template(
+    template_id: int,
+    current_user: User = Depends(require_permission("employee.read.all")),
+    db: Session = Depends(get_db),
+):
+    """Preview an uploaded Word letterhead template's text lines and detected placeholders."""
+    tpl = db.query(DocumentTemplate).filter(DocumentTemplate.id == template_id).first()
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found.")
+    if not storage_ref_exists(tpl.storage_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Letterhead template file not found in persistent storage. Re-upload the original DOCX to restore it.",
+        )
+
+    lines: list[str] = []
+    with materialize_storage_ref(tpl.storage_path, suffix=".docx") as local_path:
+        doc = DocxDocument(local_path)
+        for p in doc.paragraphs:
+            if p.text.strip():
+                lines.append(p.text.strip())
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                vals = [c.text.strip() for c in row.cells if c.text.strip()]
+                if vals:
+                    lines.append(" | ".join(vals))
+
+    return {
+        **_serialize_template(tpl),
+        "preview_lines": lines,
+    }
 
 
 # --- Offer & Internship Offer Letters ---

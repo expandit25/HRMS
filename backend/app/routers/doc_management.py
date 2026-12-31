@@ -529,7 +529,12 @@ def list_word_templates(
     db: Session = Depends(get_db),
 ):
     ensure_default_categories_and_settings(db)
-    q = db.query(DocumentTemplate)
+    q = db.query(DocumentTemplate).filter(
+        or_(
+            DocumentTemplate.description.is_(None),
+            ~DocumentTemplate.description.startswith("[ARCHIVED]"),
+        )
+    )
     if category_id:
         q = q.filter(DocumentTemplate.category_id == category_id)
     if active_only:

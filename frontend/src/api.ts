@@ -380,6 +380,14 @@ export const api = {
     );
   },
 
+  async previewDocumentTemplate(templateId: number) {
+    return request<any>(`/hr/document-templates/${templateId}/preview`);
+  },
+
+  async downloadDocumentTemplate(templateId: number, filename?: string) {
+    return this.downloadFile(`${BASE_URL}/documents/templates/${templateId}/download`, filename || `template_${templateId}.docx`);
+  },
+
   async getGeneratedLetters(documentType?: string) {
     const q = documentType && documentType !== 'ALL' ? `?document_type=${documentType}` : '';
     return request<any[]>(`/hr/letters${q}`);

@@ -524,6 +524,24 @@ export const DocumentManagementSection: React.FC = () => {
                         >
                           {t.is_active ? 'Deactivate' : 'Activate'}
                         </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!window.confirm(`Remove template "${t.name}" (v${t.version})?`)) return;
+                            try {
+                              setError(null);
+                              const res = await api.deleteDocumentTemplate(t.id);
+                              setNotice(res.message || 'Template removed.');
+                              if (configTpl?.id === t.id) setConfigTpl(null);
+                              await loadAll();
+                            } catch (err: any) {
+                              setError(err.message || 'Failed to remove template');
+                            }
+                          }}
+                          className="cursor-pointer px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-[11px] font-bold text-red-700"
+                        >
+                          Remove
+                        </button>
                       </div>
                     </div>
                   ))}
