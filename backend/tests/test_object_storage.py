@@ -425,8 +425,15 @@ def test_legacy_local_path_compatibility_and_migration_script(monkeypatch, tmp_p
     fake = _FakeS3()
     _configure_fake_s3(monkeypatch, fake)
 
-    # Create a real legacy local file
-    legacy_file = tmp_path / "legacy_doc.pdf"
+    from app.config import settings
+    from scripts.migrate_local_files_to_neon import _migrate_one
+
+    # Create a real legacy local file inside STORAGE_DIR
+    storage_dir = tmp_path / "storage"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(storage_dir))
+
+    legacy_file = storage_dir / "legacy_doc.pdf"
     legacy_bytes = b"%PDF-1.4\nlegacy\n%%EOF\n"
     legacy_file.write_bytes(legacy_bytes)
 
@@ -434,21 +441,174 @@ def test_legacy_local_path_compatibility_and_migration_script(monkeypatch, tmp_p
     assert object_storage.storage_ref_exists(str(legacy_file))
     assert object_storage.read_storage_ref(str(legacy_file)) == legacy_bytes
 
-    # Test migration helper dry-run & execute with SHA-256 verification
-    from scripts.migrate_local_files_to_neon import _migrate_one
-
-    st_dry, _ = _migrate_one(str(legacy_file), "hrms/employee_documents/EMP1/legacy_doc.pdf", "application/pdf", dry_run=True, remove_local=False)
-    assert st_dry == "WOULD_MIGRATE"
+    # Test migration helper dry-run & execute with SHA-256 verification (never deletes inside _migrate_one)
+    st_dry, _, cleanup_dry = _migrate_one(str(legacy_file), "hrms/employee_documents/EMP1/legacy_doc.pdf", "application/pdf", dry_run=True)
+    assert st_dry == "WOULD_MIGRATE" and cleanup_dry is None
     assert ("expandit-hrms-documents", "hrms/employee_documents/EMP1/legacy_doc.pdf") not in fake.objects
 
-    st_exec, new_ref = _migrate_one(str(legacy_file), "hrms/employee_documents/EMP1/legacy_doc.pdf", "application/pdf", dry_run=False, remove_local=False)
+    st_exec, new_ref, cleanup_path = _migrate_one(str(legacy_file), "hrms/employee_documents/EMP1/legacy_doc.pdf", "application/pdf", dry_run=False)
     assert st_exec == "MIGRATED"
     assert new_ref == "hrms/employee_documents/EMP1/legacy_doc.pdf"
+    assert cleanup_path == os.path.realpath(str(legacy_file))
     assert object_storage.read_storage_ref(new_ref) == legacy_bytes
-    assert legacy_file.exists()  # Old file preserved unless --remove-local-after-verify
+    assert legacy_file.exists()  # _migrate_one NEVER deletes local source files
 
-    st_missing, _ = _migrate_one("/opt/render/project/src/backend/storage/uploads/gone.pdf", "hrms/employee_documents/EMP1/gone.pdf", "application/pdf", dry_run=True, remove_local=False)
+    # Path outside STORAGE_DIR must be rejected before reading or uploading
+    outside_file = tmp_path / "outside_secret.pdf"
+    outside_file.write_bytes(legacy_bytes)
+    st_out, _, cleanup_out = _migrate_one(str(outside_file), "hrms/employee_documents/EMP1/outside.pdf", "application/pdf", dry_run=False)
+    assert st_out == "REJECTED_OUTSIDE_ROOT" and cleanup_out is None
+    assert ("expandit-hrms-documents", "hrms/employee_documents/EMP1/outside.pdf") not in fake.objects
+    assert outside_file.exists()
+
+    # Missing file inside STORAGE_DIR is reported as MISSING
+    st_missing, _, _ = _migrate_one(str(storage_dir / "gone.pdf"), "hrms/employee_documents/EMP1/gone.pdf", "application/pdf", dry_run=True)
     assert st_missing == "MISSING"
+
+
+def test_migration_db_commit_failure_retains_local_files_and_success_cleans_up_duplicates(monkeypatch, tmp_path):
+    fake = _FakeS3()
+    _configure_fake_s3(monkeypatch, fake)
+
+    from app.config import settings
+    import scripts.migrate_local_files_to_neon as mig
+
+    storage_dir = tmp_path / "storage"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(storage_dir))
+
+    shared_pdf = storage_dir / "shared_legacy.pdf"
+    shared_bytes = b"%PDF-1.4\nshared\n%%EOF\n"
+    shared_pdf.write_bytes(shared_bytes)
+
+    db = SessionLocal()
+    emp = db.query(Employee).filter(Employee.account_status == "ACTIVE").first()
+    doc1 = EmployeeDocument(
+        employee_id=emp.employee_id,
+        category="ID_PROOF",
+        title="MigTest1",
+        original_filename="shared_legacy.pdf",
+        stored_filename="shared_legacy_1.pdf",
+        storage_path=str(shared_pdf),
+        mime_type="application/pdf",
+        file_size=len(shared_bytes),
+        sha256_checksum=hashlib.sha256(shared_bytes).hexdigest(),
+        verification_status="PENDING",
+    )
+    doc2 = EmployeeDocument(
+        employee_id=emp.employee_id,
+        category="EDUCATION",
+        title="MigTest2",
+        original_filename="shared_legacy.pdf",
+        stored_filename="shared_legacy_2.pdf",
+        storage_path=str(shared_pdf),  # Duplicate source path!
+        mime_type="application/pdf",
+        file_size=len(shared_bytes),
+        sha256_checksum=hashlib.sha256(shared_bytes).hexdigest(),
+        verification_status="PENDING",
+    )
+    db.add_all([doc1, doc2])
+    db.commit()
+    ids = [doc1.id, doc2.id]
+    db.close()
+
+    try:
+        # 1. Simulate DB commit failure with --remove-local-after-verify -> local file MUST be retained
+        real_session_local = mig.SessionLocal
+
+        def _failing_session_factory():
+            s = real_session_local()
+            s.commit = lambda: (_ for _ in ()).throw(RuntimeError("Simulated DB commit failure"))
+            return s
+
+        monkeypatch.setattr(mig, "SessionLocal", _failing_session_factory)
+        with pytest.raises(RuntimeError, match="Simulated DB commit failure"):
+            mig.run_migration(dry_run=False, remove_local=True)
+        assert shared_pdf.exists(), "Local file must NOT be deleted when DB commit fails!"
+
+        # 2. Now allow real DB commit with --remove-local-after-verify -> both rows updated & duplicate source deleted once
+        monkeypatch.setattr(mig, "SessionLocal", real_session_local)
+        counts = mig.run_migration(dry_run=False, remove_local=True)
+        assert counts["MIGRATED"] >= 2
+        assert counts["LOCAL_DELETED"] >= 1
+        assert not shared_pdf.exists(), "Verified local file should be removed only after DB commit succeeds"
+
+        check_db = SessionLocal()
+        try:
+            for did in ids:
+                row = check_db.query(EmployeeDocument).filter(EmployeeDocument.id == did).first()
+                assert row.storage_path.startswith("hrms/employee_documents/")
+                assert object_storage.read_storage_ref(row.storage_path) == shared_bytes
+        finally:
+            check_db.close()
+    finally:
+        clean_db = SessionLocal()
+        clean_db.query(EmployeeDocument).filter(EmployeeDocument.id.in_(ids)).delete(synchronize_session=False)
+        clean_db.commit()
+        clean_db.close()
+
+
+def test_legacy_authority_signature_migration_idempotent_and_missing(monkeypatch, tmp_path):
+    fake = _FakeS3()
+    _configure_fake_s3(monkeypatch, fake)
+
+    import json as _json
+    from app.config import settings
+    from app.services.letter_service import list_authority_signatures
+    import scripts.migrate_local_files_to_neon as mig
+
+    storage_dir = tmp_path / "storage"
+    sig_dir = storage_dir / "letter_signatures"
+    sig_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(storage_dir))
+
+    png_bytes = _make_minimal_png()
+    sig_img = sig_dir / "sig_abc123.png"
+    sig_img.write_bytes(png_bytes)
+
+    idx_path = sig_dir / "signatures.json"
+    idx_path.write_text(
+        _json.dumps([
+            {
+                "id": "abc123",
+                "signatory_name": "Ankit Raj",
+                "signatory_designation": "Director",
+                "original_filename": "ankit_sig.png",
+                "storage_path": str(sig_img),
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    # 1. First migration transfers image + metadata and cleans up after commit
+    counts1 = mig.run_migration(dry_run=False, remove_local=True)
+    assert counts1["MIGRATED"] >= 1
+    assert ("expandit-hrms-documents", "hrms/letter_signatures/files/sig_abc123.png") in fake.objects
+    assert ("expandit-hrms-documents", "hrms/letter_signatures/metadata/abc123.json") in fake.objects
+    assert not sig_img.exists()
+    assert not idx_path.exists()
+
+    sigs = list_authority_signatures()
+    assert len(sigs) == 1 and sigs[0]["id"] == "abc123" and sigs[0]["signatory_name"] == "Ankit Raj"
+
+    # 2. Re-creating the same legacy index and running migration again is idempotent (no duplicates)
+    sig_img.write_bytes(png_bytes)
+    idx_path.write_text(
+        _json.dumps([{"id": "abc123", "signatory_name": "Ankit Raj", "signatory_designation": "Director", "original_filename": "ankit_sig.png", "storage_path": str(sig_img)}]),
+        encoding="utf-8",
+    )
+    counts2 = mig.run_migration(dry_run=False, remove_local=False)
+    assert counts2["ALREADY_S3"] >= 1
+    assert len(list_authority_signatures()) == 1
+
+    # 3. Missing legacy signature file -> reported as MISSING and index retained
+    idx_path.write_text(
+        _json.dumps([{"id": "missing999", "signatory_name": "Missing Person", "signatory_designation": "HR", "original_filename": "gone.png", "storage_path": str(sig_dir / "gone.png")}]),
+        encoding="utf-8",
+    )
+    counts3 = mig.run_migration(dry_run=False, remove_local=True)
+    assert counts3["MISSING"] >= 1
+    assert idx_path.exists(), "signatures.json must be retained when any entry is missing"
 
 
 def test_doc_management_template_activation_existence_and_legacy_path_restriction(monkeypatch, tmp_path):
