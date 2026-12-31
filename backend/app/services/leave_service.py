@@ -7,6 +7,7 @@ from fastapi import UploadFile, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services.object_storage import write_storage_object
 from app.models import (
     LeaveRequest,
     AttendanceAttachment,
@@ -47,7 +48,7 @@ ALLOWED_MIME_TYPES = {
 def validate_and_save_attachment(
     file: UploadFile,
     employee_id: str
-) -> Tuple[str, str, str, int]:
+) -> Tuple[str, str, str, str, int]:
     # Check size
     file.file.seek(0, os.SEEK_END)
     size = file.file.tell()
@@ -91,10 +92,8 @@ def validate_and_save_attachment(
     if not ext or ext not in [".pdf", ".jpg", ".jpeg", ".png"]:
         ext = ".pdf" if "pdf" in detected_mime else ".png"
 
-    safe_name = f"{employee_id}_{uuid.uuid4().hex}{ext}"
-    storage_dir = settings.STORAGE_DIR
-    os.makedirs(storage_dir, exist_ok=True)
-    target_path = os.path.join(storage_dir, safe_name)
+    safe_emp = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in employee_id)
+    safe_name = f"{safe_emp}_{uuid.uuid4().hex}{ext}"
 
     raw_bytes = file.file.read()
     if detected_mime == "application/pdf":
@@ -105,10 +104,10 @@ def validate_and_save_attachment(
                     detail="Uploaded PDF contains disallowed active content or embedded scripts."
                 )
 
-    with open(target_path, "wb") as f:
-        f.write(raw_bytes)
+    object_key = f"hrms/attendance_attachments/{safe_emp}/{safe_name}"
+    storage_ref = write_storage_object(raw_bytes, object_key, detected_mime)
 
-    return file.filename, safe_name, detected_mime, size
+    return file.filename, safe_name, storage_ref, detected_mime, size
 
 class LeaveService:
     @staticmethod
@@ -144,12 +143,13 @@ class LeaveService:
 
         orig_name = None
         stored_name = None
+        storage_ref = None
         mime_type = None
         file_size = 0
 
         # Save attachment safely if provided (mandatory for MEDICAL, optional for CL)
         if has_file:
-            orig_name, stored_name, mime_type, file_size = validate_and_save_attachment(
+            orig_name, stored_name, storage_ref, mime_type, file_size = validate_and_save_attachment(
                 attachment_file, employee.employee_id
             )
 
@@ -164,7 +164,7 @@ class LeaveService:
         db.add(leave_req)
         db.flush()
 
-        if stored_name:
+        if stored_name and storage_ref:
             attachment = AttendanceAttachment(
                 leave_request_id=leave_req.id,
                 employee_id=employee.employee_id,
@@ -172,7 +172,7 @@ class LeaveService:
                 stored_filename=stored_name,
                 mime_type=mime_type,
                 file_size=file_size,
-                storage_path=os.path.join(settings.STORAGE_DIR, stored_name)
+                storage_path=storage_ref
             )
             db.add(attachment)
 
