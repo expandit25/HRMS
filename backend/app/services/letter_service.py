@@ -13,6 +13,8 @@ import os
 import re
 import uuid
 import zipfile
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from docx import Document
@@ -20,6 +22,14 @@ from docx.shared import Inches, Pt
 from fastapi import HTTPException, UploadFile
 
 from app.config import settings
+from app.services.object_storage import (
+    list_storage_keys,
+    materialize_storage_ref,
+    object_storage_enabled,
+    read_storage_ref,
+    storage_ref_exists,
+    write_storage_object,
+)
 from app.services.letter_templates_catalog import (
     ALL_SUPPORTED_PLACEHOLDERS,
     BUILTIN_TEMPLATES,
@@ -95,6 +105,19 @@ def _signatures_index_path() -> str:
 
 
 def list_authority_signatures() -> List[Dict[str, str]]:
+    """List authority signatures from Neon Object Storage (or local fallback in dev)."""
+    if object_storage_enabled():
+        items: List[Dict[str, str]] = []
+        for metadata_key in list_storage_keys("hrms/letter_signatures/metadata/"):
+            try:
+                item = json.loads(read_storage_ref(metadata_key).decode("utf-8"))
+                storage_ref = item.get("storage_path")
+                if storage_ref and storage_ref_exists(storage_ref):
+                    items.append(item)
+            except Exception:
+                continue
+        return sorted(items, key=lambda item: item.get("created_at", ""), reverse=True)
+
     idx_path = _signatures_index_path()
     if not os.path.isfile(idx_path):
         return []
@@ -120,7 +143,7 @@ def save_authority_signature(
     signatory_name: str,
     signatory_designation: str,
 ) -> Dict[str, str]:
-    """Validate PNG/JPEG authority signature image and store securely."""
+    """Validate PNG/JPEG authority signature image and store in private persistent storage."""
     content = file.file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Signature image cannot be empty.")
@@ -128,30 +151,43 @@ def save_authority_signature(
         raise HTTPException(status_code=400, detail="Signature image must be smaller than 2MB.")
 
     ext = None
+    mime_type = None
     for mime, sig in ALLOWED_SIG_MIMES.items():
         if content.startswith(sig):
+            mime_type = mime
             ext = ".png" if mime == "image/png" else ".jpg"
             break
-    if not ext:
+    if not ext or not mime_type:
         raise HTTPException(status_code=400, detail="Only valid PNG or JPG/JPEG signature images are permitted.")
 
     sig_id = uuid.uuid4().hex[:12]
     stored_name = f"sig_{sig_id}{ext}"
-    target_path = os.path.join(signatures_root(), stored_name)
-    with open(target_path, "wb") as f:
-        f.write(content)
-
     record = {
         "id": sig_id,
         "signatory_name": signatory_name.strip(),
         "signatory_designation": signatory_designation.strip(),
         "original_filename": os.path.basename(file.filename or stored_name),
-        "storage_path": target_path,
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    existing = list_authority_signatures()
-    existing.insert(0, record)
-    with open(_signatures_index_path(), "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2)
+
+    if object_storage_enabled():
+        file_key = f"hrms/letter_signatures/files/{stored_name}"
+        metadata_key = f"hrms/letter_signatures/metadata/{sig_id}.json"
+        record["storage_path"] = write_storage_object(content, file_key, mime_type)
+        write_storage_object(
+            json.dumps(record, ensure_ascii=False).encode("utf-8"),
+            metadata_key,
+            "application/json",
+        )
+    else:
+        target_path = os.path.join(signatures_root(), stored_name)
+        with open(target_path, "wb") as f:
+            f.write(content)
+        record["storage_path"] = target_path
+        existing = list_authority_signatures()
+        existing.insert(0, record)
+        with open(_signatures_index_path(), "w", encoding="utf-8") as f:
+            json.dump(existing, f, indent=2)
 
     return {
         "id": record["id"],
@@ -247,11 +283,14 @@ def validate_and_store_template(file: UploadFile, document_type: str) -> Tuple[s
 
     checksum = hashlib.sha256(content).hexdigest()
     stored_name = f"tpl_{document_type.lower()}_{uuid.uuid4().hex}.docx"
-    target_path = os.path.join(templates_root(), stored_name)
-    with open(target_path, "wb") as f:
-        f.write(content)
+    object_key = f"hrms/letter_templates/{stored_name}"
+    storage_ref = write_storage_object(
+        content,
+        object_key,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
-    return orig_name, stored_name, target_path, checksum, found
+    return orig_name, stored_name, storage_ref, checksum, found
 
 
 def _sub_text(text: str, values: Dict[str, str]) -> str:
@@ -413,64 +452,70 @@ def render_letter_bytes(
     document_type: Optional[str] = None,
     signature_path: Optional[str] = None,
 ) -> Tuple[bytes, List[str]]:
-    """Render DOCX bytes & plain preview lines onto an uploaded company letterhead."""
-    root = templates_root()
-    abs_tpl = os.path.abspath(template_path)
-    if not abs_tpl.startswith(root) or not os.path.isfile(abs_tpl):
-        raise HTTPException(status_code=404, detail="Approved letterhead template file not found.")
+    """Render DOCX bytes & plain preview lines from Neon Object Storage or legacy local file."""
+    try:
+        with ExitStack() as stack:
+            local_tpl = stack.enter_context(materialize_storage_ref(template_path, suffix=".docx"))
+            local_sig = None
+            if signature_path:
+                sig_suffix = os.path.splitext(signature_path)[1] or ".png"
+                local_sig = stack.enter_context(materialize_storage_ref(signature_path, suffix=sig_suffix))
 
-    values = _expand_placeholder_aliases(values)
-    doc = Document(abs_tpl)
-    body_text = "\n".join(p.text for p in doc.paragraphs).strip()
-    has_body_content = bool(body_text or doc.tables)
+            values = _expand_placeholder_aliases(values)
+            doc = Document(local_tpl)
+            body_text = "\n".join(p.text for p in doc.paragraphs).strip()
+            has_body_content = bool(body_text or doc.tables)
 
-    # Always substitute header/footer placeholders (e.g., company address/date if present)
-    for sec in doc.sections:
-        for p in sec.header.paragraphs:
-            _replace_in_paragraph(p, values, signature_path)
-        for tbl in sec.header.tables:
-            for row in tbl.rows:
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        _replace_in_paragraph(p, values, signature_path)
-        for p in sec.footer.paragraphs:
-            _replace_in_paragraph(p, values, signature_path)
-        for tbl in sec.footer.tables:
-            for row in tbl.rows:
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        _replace_in_paragraph(p, values, signature_path)
+            # Always substitute header/footer placeholders (e.g., company address/date if present)
+            for sec in doc.sections:
+                for p in sec.header.paragraphs:
+                    _replace_in_paragraph(p, values, local_sig)
+                for tbl in sec.header.tables:
+                    for row in tbl.rows:
+                        for cell in row.cells:
+                            for p in cell.paragraphs:
+                                _replace_in_paragraph(p, values, local_sig)
+                for p in sec.footer.paragraphs:
+                    _replace_in_paragraph(p, values, local_sig)
+                for tbl in sec.footer.tables:
+                    for row in tbl.rows:
+                        for cell in row.cells:
+                            for p in cell.paragraphs:
+                                _replace_in_paragraph(p, values, local_sig)
 
-    preview_lines: List[str] = []
-    if has_body_content:
-        for p in doc.paragraphs:
-            _replace_in_paragraph(p, values, signature_path)
-            if p.text.strip():
-                preview_lines.append(p.text)
-        for tbl in doc.tables:
-            for row in tbl.rows:
-                row_vals = []
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        _replace_in_paragraph(p, values, signature_path)
-                    if cell.text.strip():
-                        row_vals.append(cell.text.strip())
-                if row_vals:
-                    preview_lines.append(" | ".join(row_vals))
-        # Place signature neatly above AUTHORISED SIGNATORY if no explicit {{signature_image}} tag exists
-        if signature_path and os.path.isfile(signature_path) and "{{signature_image}}" not in body_text:
-            placed = _insert_signature_near_signatory(doc, signature_path)
-            if not placed:
-                p = doc.add_paragraph()
-                p.add_run().add_picture(signature_path, width=Inches(1.5))
-            preview_lines.append("[Authorized Signature Image Attached]")
-    elif document_type and document_type in BUILTIN_TEMPLATES:
-        # Blank company letterhead DOCX -> inject the exact built-in official letter body
-        preview_lines = _append_builtin_body(doc, document_type, values, signature_path)
+            preview_lines: List[str] = []
+            if has_body_content:
+                for p in doc.paragraphs:
+                    _replace_in_paragraph(p, values, local_sig)
+                    if p.text.strip():
+                        preview_lines.append(p.text)
+                for tbl in doc.tables:
+                    for row in tbl.rows:
+                        row_vals = []
+                        for cell in row.cells:
+                            for p in cell.paragraphs:
+                                _replace_in_paragraph(p, values, local_sig)
+                            if cell.text.strip():
+                                row_vals.append(cell.text.strip())
+                        if row_vals:
+                            preview_lines.append(" | ".join(row_vals))
+                if local_sig and os.path.isfile(local_sig) and "{{signature_image}}" not in body_text:
+                    placed = _insert_signature_near_signatory(doc, local_sig)
+                    if not placed:
+                        p = doc.add_paragraph()
+                        p.add_run().add_picture(local_sig, width=Inches(1.5))
+                    preview_lines.append("[Authorized Signature Image Attached]")
+            elif document_type and document_type in BUILTIN_TEMPLATES:
+                preview_lines = _append_builtin_body(doc, document_type, values, local_sig)
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue(), preview_lines
+            buf = io.BytesIO()
+            doc.save(buf)
+            return buf.getvalue(), preview_lines
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Required letterhead template or authority signature file was not found in persistent storage. Re-upload the original DOCX/image to restore it.",
+        ) from exc
 
 
 def render_letter_from_template(
@@ -480,7 +525,7 @@ def render_letter_from_template(
     document_type: Optional[str] = None,
     signature_path: Optional[str] = None,
 ) -> Tuple[str, str, str]:
-    """Render and persist an immutable DOCX letter from an approved uploaded letterhead template."""
+    """Render and persist an immutable DOCX letter in Neon Object Storage."""
     data, _ = render_letter_bytes(
         template_path=template_path,
         values=values,
@@ -491,8 +536,11 @@ def render_letter_from_template(
 
     safe_doc_num = re.sub(r"[^A-Za-z0-9_-]", "_", document_number)
     stored_name = f"{safe_doc_num}_{uuid.uuid4().hex[:8]}.docx"
-    target_path = os.path.join(generated_letters_root(), stored_name)
-    with open(target_path, "wb") as f:
-        f.write(data)
+    object_key = f"hrms/generated_letters/{stored_name}"
+    storage_ref = write_storage_object(
+        data,
+        object_key,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
-    return stored_name, target_path, checksum
+    return stored_name, storage_ref, checksum

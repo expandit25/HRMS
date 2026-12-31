@@ -27,6 +27,7 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services.object_storage import materialize_storage_ref, write_storage_object
 from app.models import (
     DocumentAuditLog,
     DocumentCategory,
@@ -303,11 +304,14 @@ def extract_and_validate_docx_template(file: UploadFile) -> Tuple[str, str, str,
 
     checksum = hashlib.sha256(content).hexdigest()
     stored_name = f"tpl_{uuid.uuid4().hex}.docx"
-    target_path = os.path.join(doc_templates_root(), stored_name)
-    with open(target_path, "wb") as f:
-        f.write(content)
+    object_key = f"hrms/letter_templates/{stored_name}"
+    storage_ref = write_storage_object(
+        content,
+        object_key,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
-    return orig_name, stored_name, target_path, checksum, detected
+    return orig_name, stored_name, storage_ref, checksum, detected
 
 
 def build_default_field_configs(template_id: int, template_version: int, placeholders: List[str]) -> List[DocumentTemplateField]:
@@ -412,17 +416,19 @@ def render_docx_with_docxtpl(
     context: Dict[str, Any],
     output_docx_path: str,
 ) -> Tuple[str, List[str]]:
-    """Render a Word .docx template using docxtpl + SandboxedEnvironment, preserving all formatting."""
-    root = doc_templates_root()
-    abs_tpl = os.path.abspath(template_path)
-    if not abs_tpl.startswith(root) or not os.path.isfile(abs_tpl):
-        raise HTTPException(status_code=404, detail="Template file not found in secure storage.")
-
+    """Render a Word .docx template from Neon Object Storage or legacy local path."""
     safe_context = {k: ("" if v is None else str(v)) for k, v in context.items()}
-    tpl = DocxTemplate(abs_tpl)
-    env = SandboxedEnvironment(autoescape=False)
-    tpl.render(safe_context, jinja_env=env)
-    tpl.save(output_docx_path)
+    try:
+        with materialize_storage_ref(template_path, suffix=".docx") as local_tpl:
+            tpl = DocxTemplate(local_tpl)
+            env = SandboxedEnvironment(autoescape=False)
+            tpl.render(safe_context, jinja_env=env)
+            tpl.save(output_docx_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Template file not found in persistent storage. Re-upload the original DOCX to restore it.",
+        ) from exc
 
     with open(output_docx_path, "rb") as f:
         data = f.read()
@@ -575,21 +581,39 @@ def execute_document_generation_job(doc_id: int, actor_user_id: Optional[int], a
         values = json.loads(doc.placeholder_values) if doc.placeholder_values else {}
         safe_num = re.sub(r"[^A-Za-z0-9_-]", "_", doc.document_number)
         uid = uuid.uuid4().hex[:8]
-        out_root = generated_docs_root()
+        year_seg = str(date.today().year)
         docx_filename = f"{safe_num}_{uid}.docx"
         pdf_filename = f"{safe_num}_{uid}.pdf"
-        docx_path = os.path.join(out_root, docx_filename)
-        pdf_path = os.path.join(out_root, pdf_filename)
 
-        docx_sha, _ = render_docx_with_docxtpl(tpl.storage_path, values, docx_path)
-        pdf_sha, page_count, converter = convert_docx_to_pdf(docx_path, pdf_path)
+        with tempfile.TemporaryDirectory(prefix="hrms_docgen_") as tmpdir:
+            tmp_docx = os.path.join(tmpdir, docx_filename)
+            tmp_pdf = os.path.join(tmpdir, pdf_filename)
+
+            docx_sha, _ = render_docx_with_docxtpl(tpl.storage_path, values, tmp_docx)
+            pdf_sha, page_count, converter = convert_docx_to_pdf(tmp_docx, tmp_pdf)
+
+            with open(tmp_docx, "rb") as df:
+                docx_bytes = df.read()
+            with open(tmp_pdf, "rb") as pf:
+                pdf_bytes = pf.read()
+
+        docx_ref = write_storage_object(
+            docx_bytes,
+            f"hrms/generated_letters/{year_seg}/{docx_filename}",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        pdf_ref = write_storage_object(
+            pdf_bytes,
+            f"hrms/generated_letters/{year_seg}/{pdf_filename}",
+            "application/pdf",
+        )
 
         now = datetime.now(timezone.utc)
-        doc.docx_storage_path = docx_path
-        doc.pdf_storage_path = pdf_path
+        doc.docx_storage_path = docx_ref
+        doc.pdf_storage_path = pdf_ref
         doc.pdf_sha256_checksum = pdf_sha
         doc.stored_filename = pdf_filename
-        doc.storage_path = pdf_path
+        doc.storage_path = pdf_ref
         doc.mime_type = "application/pdf"
         doc.sha256_checksum = pdf_sha
         doc.status = "ISSUED"

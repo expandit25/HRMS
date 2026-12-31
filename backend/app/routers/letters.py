@@ -9,7 +9,7 @@ from typing import Optional
 
 from docx import Document as DocxDocument
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -30,6 +30,12 @@ from app.models import (
 from app.rbac import require_permission
 from app.routers.auth import get_client_ip
 from app.routers.me import _require_linked_employee
+from app.services.object_storage import (
+    delete_storage_ref,
+    read_storage_ref,
+    storage_ref_exists,
+    write_storage_object,
+)
 from app.services.letter_service import (
     ALLOWED_DOCUMENT_TYPES,
     ALLOWED_PLACEHOLDERS,
@@ -136,19 +142,18 @@ def _serialize_letter(g: GeneratedDocument) -> dict:
     }
 
 
-def _serve_issued_letter(doc: GeneratedDocument) -> FileResponse:
+def _serve_issued_letter(doc: GeneratedDocument) -> Response:
     if doc.status != "ISSUED" or not doc.storage_path:
         raise HTTPException(status_code=400, detail="Only approved and issued letters can be downloaded.")
-    root = generated_letters_root()
-    abs_path = os.path.abspath(doc.storage_path)
-    if not abs_path.startswith(root) or not os.path.isfile(abs_path):
-        raise HTTPException(status_code=404, detail="Generated letter file not found in secure storage.")
+    try:
+        content = read_storage_ref(doc.storage_path, allowed_local_root=settings.STORAGE_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Generated letter file not found in persistent storage.") from exc
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{doc.document_number}_{doc.document_type}.docx")
-    return FileResponse(
-        path=abs_path,
+    return Response(
+        content=content,
         media_type=doc.mime_type or "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        filename=safe_name,
-        content_disposition_type="attachment",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 
@@ -202,6 +207,68 @@ def upload_letterhead_template(
         raise HTTPException(status_code=400, detail="target_audience must be EMPLOYEE, INTERN, or BOTH")
 
     orig_name, stored_name, storage_path, checksum, placeholders = validate_and_store_template(file, dtype)
+
+    # Restore matching template rows whose file disappeared from legacy local disk (exact SHA-256 match)
+    matching_records = (
+        db.query(DocumentTemplate)
+        .filter(
+            DocumentTemplate.document_type == dtype,
+            DocumentTemplate.sha256_checksum == checksum,
+            or_(
+                DocumentTemplate.description.is_(None),
+                ~DocumentTemplate.description.startswith("[ARCHIVED]"),
+            ),
+        )
+        .order_by(DocumentTemplate.version.desc())
+        .all()
+    )
+    missing_records = [row for row in matching_records if not storage_ref_exists(row.storage_path)]
+    if missing_records:
+        file.file.seek(0)
+        source_bytes = file.file.read()
+        if activate_immediately:
+            db.query(DocumentTemplate).filter(
+                DocumentTemplate.document_type == dtype,
+                DocumentTemplate.is_active.is_(True),
+            ).update({DocumentTemplate.is_active: False}, synchronize_session=False)
+
+        restored_rows = []
+        for idx, row in enumerate(missing_records):
+            if idx == 0:
+                row_stored_name, row_storage_ref = stored_name, storage_path
+            else:
+                row_stored_name = f"tpl_{dtype.lower()}_{uuid.uuid4().hex}.docx"
+                row_storage_ref = write_storage_object(
+                    source_bytes,
+                    f"hrms/letter_templates/{row_stored_name}",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            row.name = name.strip()
+            row.target_audience = audience
+            row.original_filename = orig_name
+            row.stored_filename = row_stored_name
+            row.storage_path = row_storage_ref
+            if activate_immediately:
+                row.is_active = idx == 0
+                if idx == 0:
+                    row.approved_by_user_id = hr_user.id
+            db.add(
+                AuditLog(
+                    actor=hr_user.username,
+                    actor_role=hr_user.role,
+                    action="LETTER_TEMPLATE_RESTORED",
+                    entity_type="DOCUMENT_TEMPLATE",
+                    entity_id=str(row.id),
+                    after_values=json.dumps({"document_type": dtype, "version": row.version, "is_active": row.is_active}),
+                    reason=f"Restored missing {dtype} letterhead template v{row.version} to Neon Object Storage",
+                    ip_address=get_client_ip(request),
+                )
+            )
+            restored_rows.append(row)
+        db.commit()
+        for row in restored_rows:
+            db.refresh(row)
+        return _serialize_template(restored_rows[0])
 
     latest = (
         db.query(DocumentTemplate)
@@ -260,6 +327,11 @@ def activate_letterhead_template(
     tpl = db.query(DocumentTemplate).filter(DocumentTemplate.id == template_id).first()
     if not tpl:
         raise HTTPException(status_code=404, detail="Template not found")
+    if not storage_ref_exists(tpl.storage_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Letterhead template file is missing from persistent storage. Re-upload the original DOCX to restore this template version.",
+        )
 
     db.query(DocumentTemplate).filter(
         DocumentTemplate.document_type == tpl.document_type,
@@ -305,19 +377,15 @@ def delete_letterhead_template(
     tpl_type = tpl.document_type
     tpl_ver = tpl.version
 
+    object_to_delete = None
     if ref_count > 0:
         tpl.is_active = False
         tpl.description = f"[ARCHIVED] {tpl.description or ''}".strip()
         action_detail = f"Archived {tpl_type} template '{tpl_name}' v{tpl_ver} (referenced by {ref_count} generated document(s))"
     else:
-        storage_path = tpl.storage_path
+        object_to_delete = tpl.storage_path
         db.query(DocumentTemplateField).filter(DocumentTemplateField.template_id == tpl.id).delete(synchronize_session=False)
         db.delete(tpl)
-        if storage_path and os.path.isfile(storage_path):
-            try:
-                os.remove(storage_path)
-            except OSError:
-                pass
         action_detail = f"Deleted {tpl_type} template '{tpl_name}' v{tpl_ver}"
 
     db.add(
@@ -332,6 +400,8 @@ def delete_letterhead_template(
         )
     )
     db.commit()
+    if object_to_delete:
+        delete_storage_ref(object_to_delete)
     return {"message": action_detail, "archived": ref_count > 0, "id": template_id}
 
 
@@ -830,8 +900,11 @@ def preview_letter_draft(
     if not doc:
         raise HTTPException(status_code=404, detail="Letter record not found.")
     tpl = db.query(DocumentTemplate).filter(DocumentTemplate.id == doc.template_id).first()
-    if not tpl or not os.path.isfile(tpl.storage_path):
-        raise HTTPException(status_code=404, detail="Associated letterhead template file not found.")
+    if not tpl or not storage_ref_exists(tpl.storage_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Associated letterhead template file not found in persistent storage. Re-upload the original DOCX to restore this version.",
+        )
 
     _, rendered_lines = _render_preview_docx_bytes(doc, tpl)
     values = json.loads(doc.placeholder_values) if doc.placeholder_values else {}
@@ -854,8 +927,11 @@ def download_letter_draft_preview_docx(
     if not doc:
         raise HTTPException(status_code=404, detail="Letter record not found.")
     tpl = db.query(DocumentTemplate).filter(DocumentTemplate.id == doc.template_id).first()
-    if not tpl or not os.path.isfile(tpl.storage_path):
-        raise HTTPException(status_code=404, detail="Associated letterhead template file not found.")
+    if not tpl or not storage_ref_exists(tpl.storage_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Associated letterhead template file not found in persistent storage. Re-upload the original DOCX to restore this version.",
+        )
 
     raw_bytes, _ = _render_preview_docx_bytes(doc, tpl)
     safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', f"DRAFT_PREVIEW_{doc.document_number}.docx")
@@ -914,17 +990,16 @@ def delete_generated_letter(
     doc_num = doc.document_number
     doc_type = doc.document_type
     doc_status = doc.status
-    paths = [p for p in (doc.storage_path, getattr(doc, "pdf_storage_path", None)) if p]
+    paths = list(dict.fromkeys(
+        p for p in (
+            doc.storage_path,
+            getattr(doc, "docx_storage_path", None),
+            getattr(doc, "pdf_storage_path", None),
+        ) if p
+    ))
 
     db.query(DocumentAuditLog).filter(DocumentAuditLog.document_id == doc.id).delete(synchronize_session=False)
     db.delete(doc)
-    for p in paths:
-        if os.path.isfile(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-
     db.add(
         AuditLog(
             actor=hr_user.username,
@@ -937,6 +1012,8 @@ def delete_generated_letter(
         )
     )
     db.commit()
+    for p in paths:
+        delete_storage_ref(p)
     return {"message": f"Removed letter {doc_num}.", "id": letter_id}
 
 

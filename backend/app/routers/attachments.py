@@ -1,13 +1,14 @@
 import os
 import re
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import AttendanceAttachment, User
 from app.rbac import require_any_permission
 from app.config import settings
+from app.services.object_storage import read_storage_ref
 
 router = APIRouter(prefix="/api/attachments", tags=["Attachments"])
 
@@ -21,19 +22,16 @@ def download_attachment(
     if not attachment:
         raise HTTPException(status_code=404, detail="Attachment record not found")
 
-    storage_root = os.path.abspath(settings.STORAGE_DIR)
-    file_path = os.path.abspath(attachment.storage_path)
-
-    # Ensure path traversal cannot escape the configured storage directory
-    if not file_path.startswith(storage_root) or not os.path.isfile(file_path):
-        raise HTTPException(status_code=404, detail="Physical document not found on server")
+    try:
+        content = read_storage_ref(attachment.storage_path, allowed_local_root=settings.STORAGE_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Physical document not found on server") from exc
 
     # Sanitize download filename for Content-Disposition header against CR/LF and quotes
     safe_filename = re.sub(r'[\r\n"]', '_', attachment.original_filename or f"attachment_{attachment_id}")
 
-    return FileResponse(
-        path=file_path,
+    return Response(
+        content=content,
         media_type=attachment.mime_type or "application/octet-stream",
-        filename=safe_filename,
-        content_disposition_type="inline",
+        headers={"Content-Disposition": f'inline; filename="{safe_filename}"'},
     )

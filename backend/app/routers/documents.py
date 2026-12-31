@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ from app.models import (
 from app.rbac import require_permission
 from app.routers.auth import get_client_ip
 from app.routers.me import _require_linked_employee
+from app.services.object_storage import read_storage_ref, write_storage_object
 
 router = APIRouter(tags=["Employee Documents"])
 
@@ -93,12 +94,12 @@ def _save_private_document(file: UploadFile, employee_id: str):
         ext = ".pdf" if detected_mime == "application/pdf" else (".png" if detected_mime == "image/png" else ".jpg")
 
     checksum = hashlib.sha256(content).hexdigest()
-    stored_name = f"{employee_id}_{uuid.uuid4().hex}{ext}"
-    target_path = os.path.join(_docs_root(), stored_name)
-    with open(target_path, "wb") as f:
-        f.write(content)
+    safe_emp = re.sub(r"[^A-Za-z0-9_-]", "_", employee_id)
+    stored_name = f"{safe_emp}_{uuid.uuid4().hex}{ext}"
+    object_key = f"hrms/employee_documents/{safe_emp}/{stored_name}"
+    storage_ref = write_storage_object(content, object_key, detected_mime)
 
-    return orig_name, stored_name, target_path, detected_mime, size, checksum
+    return orig_name, stored_name, storage_ref, detected_mime, size, checksum
 
 
 def _serialize_doc(doc: EmployeeDocument) -> dict:
@@ -118,17 +119,16 @@ def _serialize_doc(doc: EmployeeDocument) -> dict:
     }
 
 
-def _serve_verified_file(doc: EmployeeDocument) -> FileResponse:
-    root = _docs_root()
-    file_path = os.path.abspath(doc.storage_path)
-    if not file_path.startswith(root) or not os.path.isfile(file_path):
-        raise HTTPException(status_code=404, detail="Document file not found in secure storage.")
+def _serve_verified_file(doc: EmployeeDocument) -> Response:
+    try:
+        content = read_storage_ref(doc.storage_path, allowed_local_root=settings.STORAGE_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document file not found in secure storage.") from exc
     safe_name = re.sub(r'[\r\n"]', "_", doc.original_filename or f"document_{doc.id}")
-    return FileResponse(
-        path=file_path,
+    return Response(
+        content=content,
         media_type=doc.mime_type or "application/octet-stream",
-        filename=safe_name,
-        content_disposition_type="attachment",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 

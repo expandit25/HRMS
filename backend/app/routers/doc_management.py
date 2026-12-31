@@ -9,12 +9,13 @@ from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models import (
     DocumentAuditLog,
@@ -41,6 +42,7 @@ from app.services.doc_automation_service import (
     render_docx_with_docxtpl,
     resolve_employee_and_company_values,
 )
+from app.services.object_storage import read_storage_ref, storage_ref_exists
 
 router = APIRouter(tags=["Document Management & PDF Automation"])
 
@@ -193,10 +195,10 @@ def _serialize_generated_doc(
             snapshot = json.loads(d.placeholder_values)
         except Exception:
             snapshot = {}
-    pdf_ready = bool(d.pdf_storage_path and os.path.isfile(d.pdf_storage_path))
+    pdf_ready = bool(d.pdf_storage_path and storage_ref_exists(d.pdf_storage_path))
     docx_ready = bool(
-        (d.docx_storage_path and os.path.isfile(d.docx_storage_path))
-        or (d.storage_path and d.storage_path.endswith(".docx") and os.path.isfile(d.storage_path))
+        (d.docx_storage_path and storage_ref_exists(d.docx_storage_path))
+        or (d.storage_path and d.storage_path.endswith(".docx") and storage_ref_exists(d.storage_path))
     )
     return {
         "id": d.id,
@@ -609,6 +611,11 @@ def update_word_template(
         tpl.document_type = cat.code
 
     if payload.is_active is True:
+        if not storage_ref_exists(tpl.storage_path):
+            raise HTTPException(
+                status_code=404,
+                detail="Template file is missing from persistent storage. Re-upload the original DOCX before activating.",
+            )
         fields = db.query(DocumentTemplateField).filter(DocumentTemplateField.template_id == tpl.id).all()
         _validate_field_mappings_ready_for_activation(fields)
         # Deactivate other versions in the same template group while retaining them
@@ -1028,7 +1035,7 @@ def retry_failed_document_job(
     doc = db.query(GeneratedDocument).filter(GeneratedDocument.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Generated document not found.")
-    if doc.job_status == "COMPLETED" and doc.pdf_storage_path and os.path.isfile(doc.pdf_storage_path):
+    if doc.job_status == "COMPLETED" and doc.pdf_storage_path and storage_ref_exists(doc.pdf_storage_path):
         return {"id": doc.id, "job_status": "COMPLETED", "message": "Document PDF is already generated."}
     doc.job_status = "QUEUED"
     doc.job_error = None
@@ -1180,6 +1187,28 @@ def get_document_job_status(
     }
 
 
+@router.get("/api/documents/templates/{template_id}/download")
+def download_document_template(
+    template_id: int,
+    hr_user: User = Depends(require_permission("document.template.manage")),
+    db: Session = Depends(get_db),
+):
+    """Download an uploaded DOCX template from persistent Neon Object Storage."""
+    tpl = db.query(DocumentTemplate).filter(DocumentTemplate.id == template_id).first()
+    if not tpl or not tpl.storage_path:
+        raise HTTPException(status_code=404, detail="Template not found.")
+    try:
+        content = read_storage_ref(tpl.storage_path, allowed_local_root=settings.STORAGE_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Template file not found in persistent storage.") from exc
+    safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", tpl.original_filename or f"template_{tpl.id}.docx")
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
 @router.get("/api/documents/{doc_id}/download")
 def download_generated_document(
     doc_id: int,
@@ -1192,7 +1221,6 @@ def download_generated_document(
         raise HTTPException(status_code=404, detail="Document not found.")
     _authorize_document_access(doc, current_user, db)
 
-    root = generated_docs_root()
     if format == "pdf":
         target = doc.pdf_storage_path or (doc.storage_path if (doc.storage_path or "").endswith(".pdf") else None)
         media_type = "application/pdf"
@@ -1204,9 +1232,10 @@ def download_generated_document(
 
     if not target:
         raise HTTPException(status_code=404, detail=f"Requested {format.upper()} file is not available for this document.")
-    abs_path = os.path.abspath(target)
-    if not abs_path.startswith(root) or not os.path.isfile(abs_path):
-        raise HTTPException(status_code=404, detail="Document file not found in secure storage.")
+    try:
+        content = read_storage_ref(target, allowed_local_root=settings.STORAGE_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document file not found in persistent storage.") from exc
 
     db.add(
         DocumentAuditLog(
@@ -1221,11 +1250,10 @@ def download_generated_document(
     db.commit()
 
     safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", f"{doc.document_number}{ext}")
-    return FileResponse(
-        path=abs_path,
+    return Response(
+        content=content,
         media_type=media_type,
-        filename=safe_name,
-        content_disposition_type="attachment",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 
