@@ -611,6 +611,94 @@ def test_legacy_authority_signature_migration_idempotent_and_missing(monkeypatch
     assert idx_path.exists(), "signatures.json must be retained when any entry is missing"
 
 
+def test_legacy_signature_metadata_verification_and_malformed_index_preservation(monkeypatch, tmp_path):
+    fake = _FakeS3()
+    _configure_fake_s3(monkeypatch, fake)
+
+    import json as _json
+    from app.config import settings
+    import scripts.migrate_local_files_to_neon as mig
+
+    storage_dir = tmp_path / "storage"
+    sig_dir = storage_dir / "letter_signatures"
+    sig_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(storage_dir))
+
+    png_bytes = _make_minimal_png()
+    idx_path = sig_dir / "signatures.json"
+
+    # Case 1: Existing Neon metadata with MISSING image + AVAILABLE local source -> restores image & updates metadata
+    restore_img = sig_dir / "sig_rest01.png"
+    restore_img.write_bytes(png_bytes)
+    object_storage.write_storage_object(
+        _json.dumps({
+            "id": "rest01",
+            "signatory_name": "Ankit Raj",
+            "signatory_designation": "Director",
+            "storage_path": "hrms/letter_signatures/files/sig_rest01.png",
+        }).encode("utf-8"),
+        "hrms/letter_signatures/metadata/rest01.json",
+        "application/json",
+    )
+    idx_path.write_text(
+        _json.dumps([{"id": "rest01", "signatory_name": "Ankit Raj", "signatory_designation": "Director", "storage_path": str(restore_img)}]),
+        encoding="utf-8",
+    )
+    c1 = mig.run_migration(dry_run=False, remove_local=True)
+    assert c1["MIGRATED"] >= 1
+    assert object_storage.read_storage_ref("hrms/letter_signatures/files/sig_rest01.png") == png_bytes
+    assert not restore_img.exists()
+    assert not idx_path.exists()
+
+    # Case 2: Existing Neon metadata with MISSING image + NO local source -> fails as MISSING, retains index
+    object_storage.write_storage_object(
+        _json.dumps({
+            "id": "orph02",
+            "signatory_name": "Orphan Signer",
+            "signatory_designation": "VP",
+            "storage_path": "hrms/letter_signatures/files/sig_orph02.png",
+        }).encode("utf-8"),
+        "hrms/letter_signatures/metadata/orph02.json",
+        "application/json",
+    )
+    idx_path.write_text(
+        _json.dumps([{"id": "orph02", "signatory_name": "Orphan Signer", "signatory_designation": "VP", "storage_path": str(sig_dir / "sig_orph02.png")}]),
+        encoding="utf-8",
+    )
+    c2 = mig.run_migration(dry_run=False, remove_local=True)
+    assert c2["MISSING"] >= 1
+    assert idx_path.exists()
+
+    # Case 3: Invalid metadata JSON in Neon -> fails as VERIFY_FAILED, retains local image and index
+    bad_meta_img = sig_dir / "sig_badjson.png"
+    bad_meta_img.write_bytes(png_bytes)
+    object_storage.write_storage_object(b"{not-valid-json", "hrms/letter_signatures/metadata/badjson.json", "application/json")
+    idx_path.write_text(
+        _json.dumps([{"id": "badjson", "signatory_name": "Bad Meta", "signatory_designation": "HR", "storage_path": str(bad_meta_img)}]),
+        encoding="utf-8",
+    )
+    c3 = mig.run_migration(dry_run=False, remove_local=True)
+    assert c3["VERIFY_FAILED"] >= 1
+    assert bad_meta_img.exists()
+    assert idx_path.exists()
+
+    # Case 4 & 5: Malformed string/null entry alongside a valid entry -> incomplete; ALL local files & index preserved
+    good_img = sig_dir / "sig_good04.png"
+    good_img.write_bytes(png_bytes)
+    idx_path.write_text(
+        _json.dumps([
+            {"id": "good04", "signatory_name": "Valid Signer", "signatory_designation": "Lead", "storage_path": str(good_img)},
+            "malformed-string-entry",
+            None,
+        ]),
+        encoding="utf-8",
+    )
+    c4 = mig.run_migration(dry_run=False, remove_local=True)
+    assert c4["VERIFY_FAILED"] >= 2
+    assert good_img.exists(), "Valid local image must NOT be selectively deleted when signatures.json is incomplete"
+    assert idx_path.exists(), "signatures.json must be preserved when any entry is malformed"
+
+
 def test_doc_management_template_activation_existence_and_legacy_path_restriction(monkeypatch, tmp_path):
     fake = _FakeS3()
     _configure_fake_s3(monkeypatch, fake)

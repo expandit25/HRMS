@@ -40,6 +40,7 @@ from app.models import (
 from app.services.object_storage import (
     is_object_key,
     object_storage_enabled,
+    read_storage_ref,
     storage_ref_exists,
     verify_storage_checksum,
     write_storage_object,
@@ -119,6 +120,13 @@ def _migrate_one(
     return "MIGRATED", stored_ref, contained
 
 
+SIGNATURE_FILES_PREFIX = "hrms/letter_signatures/files/"
+
+
+def _is_valid_signature_object_key(ref: object) -> bool:
+    return isinstance(ref, str) and ref.startswith(SIGNATURE_FILES_PREFIX) and ".." not in ref and "\\" not in ref
+
+
 def _migrate_legacy_signatures(
     dry_run: bool,
     counts: Dict[str, int],
@@ -128,6 +136,8 @@ def _migrate_legacy_signatures(
     """Migrate legacy letter_signatures/signatures.json and signature images into Neon Object Storage.
 
     Returns (verified_image_paths_to_cleanup, index_path_if_all_migrated).
+    If ANY entry is malformed, missing, rejected, or unverified, returns (set(), None)
+    so neither signatures.json nor any local signature images are deleted selectively.
     """
     verified_images: Set[str] = set()
     idx_raw = os.path.join(settings.STORAGE_DIR, "letter_signatures", "signatures.json")
@@ -139,28 +149,32 @@ def _migrate_legacy_signatures(
         with open(idx_path, "r", encoding="utf-8") as handle:
             items = json.load(handle)
         if not isinstance(items, list):
-            return verified_images, None
+            counts["VERIFY_FAILED"] += 1
+            missing_report.append("letter_signatures/signatures.json root is not a JSON list; retained.")
+            return set(), None
     except Exception as exc:
+        counts["VERIFY_FAILED"] += 1
         missing_report.append(f"letter_signatures/signatures.json unreadable: {exc}")
-        return verified_images, None
+        return set(), None
 
     all_clean = True
-    for entry in items:
+    for idx_num, entry in enumerate(items):
         if not isinstance(entry, dict):
-            continue
-        sig_id = _safe_segment(str(entry.get("id") or ""))
-        if not sig_id or sig_id == "unknown":
             all_clean = False
-            missing_report.append("letter_signatures entry missing valid id; re-upload via Admin UI.")
+            counts["VERIFY_FAILED"] += 1
+            missing_report.append(
+                f"letter_signatures/signatures.json[{idx_num}] is malformed (non-object entry); retaining all local signature files."
+            )
             continue
 
-        metadata_key = f"hrms/letter_signatures/metadata/{sig_id}.json"
-        if storage_ref_exists(metadata_key):
-            counts["ALREADY_S3"] += 1
-            src = entry.get("storage_path")
-            contained = _resolve_contained_local_path(src) if src else None
-            if contained and os.path.isfile(contained):
-                verified_images.add(contained)
+        raw_id = entry.get("id")
+        sig_id = _safe_segment(str(raw_id)) if isinstance(raw_id, str) and raw_id.strip() else ""
+        if not sig_id or sig_id == "unknown":
+            all_clean = False
+            counts["VERIFY_FAILED"] += 1
+            missing_report.append(
+                f"letter_signatures/signatures.json[{idx_num}] has missing or invalid id; retaining all local signature files."
+            )
             continue
 
         src_path = str(entry.get("storage_path") or "")
@@ -168,7 +182,33 @@ def _migrate_legacy_signatures(
         if ext not in {".png", ".jpg", ".jpeg"}:
             ext = ".png"
         mime_type = "image/png" if ext == ".png" else "image/jpeg"
-        file_key = f"hrms/letter_signatures/files/sig_{sig_id}{ext}"
+        file_key = f"{SIGNATURE_FILES_PREFIX}sig_{sig_id}{ext}"
+        metadata_key = f"hrms/letter_signatures/metadata/{sig_id}.json"
+
+        existing_meta: Optional[Dict[str, object]] = None
+        if storage_ref_exists(metadata_key):
+            try:
+                parsed = json.loads(read_storage_ref(metadata_key).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("Metadata JSON is not an object")
+                existing_meta = parsed
+            except Exception as exc:
+                all_clean = False
+                counts["VERIFY_FAILED"] += 1
+                missing_report.append(
+                    f"letter_signatures.id={sig_id}: existing Neon metadata JSON is invalid ({exc}); retaining local files."
+                )
+                continue
+
+            existing_img_ref = existing_meta.get("storage_path")
+            if _is_valid_signature_object_key(existing_img_ref) and storage_ref_exists(str(existing_img_ref)):
+                counts["ALREADY_S3"] += 1
+                contained = _resolve_contained_local_path(src_path) if src_path else None
+                if contained and os.path.isfile(contained):
+                    verified_images.add(contained)
+                continue
+            # Existing metadata exists, but its image object is missing or has an invalid prefix:
+            # attempt safe restoration from local source below.
 
         st, info, cleanup_src = _migrate_one(src_path, file_key, mime_type, dry_run)
         if st in counts:
@@ -192,12 +232,15 @@ def _migrate_legacy_signatures(
             continue
 
         if st == "MIGRATED":
+            base_meta = existing_meta if isinstance(existing_meta, dict) else {}
             meta_record = {
                 "id": sig_id,
-                "signatory_name": str(entry.get("signatory_name") or "").strip(),
-                "signatory_designation": str(entry.get("signatory_designation") or "").strip(),
-                "original_filename": os.path.basename(str(entry.get("original_filename") or f"sig_{sig_id}{ext}")),
-                "created_at": str(entry.get("created_at") or datetime.now(timezone.utc).isoformat()),
+                "signatory_name": str(entry.get("signatory_name") or base_meta.get("signatory_name") or "").strip(),
+                "signatory_designation": str(entry.get("signatory_designation") or base_meta.get("signatory_designation") or "").strip(),
+                "original_filename": os.path.basename(
+                    str(entry.get("original_filename") or base_meta.get("original_filename") or f"sig_{sig_id}{ext}")
+                ),
+                "created_at": str(entry.get("created_at") or base_meta.get("created_at") or datetime.now(timezone.utc).isoformat()),
                 "storage_path": info,
             }
             meta_bytes = json.dumps(meta_record, ensure_ascii=False).encode("utf-8")
@@ -210,7 +253,9 @@ def _migrate_legacy_signatures(
             if cleanup_src:
                 verified_images.add(cleanup_src)
 
-    return verified_images, (idx_path if all_clean and items else None)
+    if not all_clean:
+        return set(), None
+    return verified_images, (idx_path if items else None)
 
 
 def run_migration(dry_run: bool = True, remove_local: bool = False) -> Dict[str, int]:
